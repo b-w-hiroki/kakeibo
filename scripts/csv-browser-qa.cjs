@@ -27,7 +27,7 @@ const assert=require('node:assert/strict');
    }
    const state=()=>page.evaluate(()=>localStorage.getItem('kakeibo_ah'));
    text=await assetUpload('#assethistfile','10,2,2026/10/30,100,88\n',false);assert.match(text,/新規 1ヶ月 \/ 更新 0ヶ月 \/ 維持 0ヶ月/);
-   assert.equal(await state(),'[]');
+   assert.equal(await state(),null);
    await assetUpload('#csvfile','10,2,2026/10/30,100,88\n',true);
    await page.waitForFunction(()=>JSON.parse(localStorage.getItem('kakeibo_ah'))?.[0]?.total===100);
    text=await assetUpload('#assethistfile','20,3,2026/11/01,200,177\n40,5,2026/11/30,300,255\n',true);
@@ -51,9 +51,53 @@ const assert=require('node:assert/strict');
    assert.equal(await page.evaluate(()=>localStorage.getItem('kakeibo_csv')),saved);
    await page.reload();
    assert.equal(await state(),oldAssets);
+   const stale=await context.newPage();
+   await stale.goto('http://127.0.0.1:4394/');
+   await stale.evaluate(()=>switchTab('manual'));
+   await assetUpload('#assethistfile','35,2,2026/12/19,350,313\n',true);
+   await page.waitForFunction(()=>JSON.parse(localStorage.getItem('kakeibo_ah'))?.[2]?.month==='2026/12');
+   const three=await state();
+   await stale.evaluate(()=>[...document.querySelectorAll('button')].find(b=>b.getAttribute('onclick')==="addRow('exp')").click());
+   await stale.evaluate(()=>updManual('exp',manualExp.at(-1).id,'amt','140'));
+   await stale.waitForFunction(()=>JSON.parse(localStorage.getItem('kakeibo_exp'))?.at(-1)?.amt===140);
+   const expense=await stale.evaluate(()=>localStorage.getItem('kakeibo_exp'));
+   assert.equal(await state(),three,'manual save in stale tab must not undo import');
+   // A stale clear is refused, even while the old tab still shows the remove button.
+   await stale.evaluate(()=>clearAssetHist());
+   assert.equal(await state(),three);
+   await stale.close();
+   const short='日付,合計\n2026/12/19,200\n';
+   await page.locator('#assethistfile').setInputFiles({name:'incomplete.csv',mimeType:'text/csv',buffer:Buffer.from(short)});
+   await page.waitForFunction(()=>document.body.textContent.includes('保存済みの残高がある内訳列がありません'));
+   assert.equal(await state(),three);
+   text=await assetUpload('#assethistfile','34,2,2026/12/19,349,313\n',false);
+   assert.match(text,/合計 350→349円/);
+   assert.match(text,/投信 35→34円/);
+   assert.equal(await state(),three);
+   await page.reload();
+   assert.equal(await state(),three);
+   assert.equal(await page.evaluate(()=>localStorage.getItem('kakeibo_exp')),expense);
+   if(width===390){
+    page.once('dialog', d=>d.dismiss());
+    await page.evaluate(()=>clearAssetHist());
+    assert.equal(await state(),three);
+    page.once('dialog', d=>d.accept());
+    await page.evaluate(()=>clearAssetHist());
+    assert.equal(await state(),'[]');
+    assert.equal(await page.evaluate(()=>localStorage.getItem('kakeibo_exp')),expense);
+    page.once('dialog', d=>d.accept());
+    await page.evaluate(()=>loadSampleData());
+    const sample=JSON.parse(await state());
+    assert.equal(sample.length,14);
+    page.once('dialog', d=>d.accept());
+    await page.evaluate(history=>importBackup([new File([JSON.stringify({_app:'kakeibo',_version:1,store:{kakeibo_ah:history}})],'test-backup.json',{type:'application/json'})]),three);
+    await page.waitForFunction(history=>localStorage.getItem('kakeibo_ah')===history,three);
+    assert.equal(await page.evaluate(()=>localStorage.getItem('kakeibo_exp')),expense);
+
+   }
    await page.screenshot({path:`asset-import-${width}.png`,fullPage:true});
    await context.close();
   }
-  console.log('PASS: 390/320 CSV preview, cancel, accept, same-name cancel, duplicate cancel; asset month delta, reordered columns, preserve missing months, older/cancel/quota/malformed and reload');
+  console.log('PASS: 390/320 CSV preview, cancel, accept, same-name cancel, duplicate cancel; asset month delta, reordered columns, preserve missing months, older/cancel/quota/malformed, reload, two tabs, missing columns, clear and sample');
  }finally{await browser.close();}
 })().catch(e=>{console.error(e);process.exitCode=1;});
