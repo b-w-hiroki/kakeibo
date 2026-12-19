@@ -884,7 +884,7 @@ tr.row-excluded td:not(:last-child){opacity:.4;text-decoration:line-through;}
       </div>
       <div class="drop-zone ah-zone" id="asset-hist-dropzone" onclick="document.getElementById('assethistfile').click()" style="border-color:rgba(167,139,250,.3);margin-top:1rem;">
         <div class="drop-title" style="color:var(--purple);">資産推移CSVをここにドロップ（任意）</div>
-        <div class="drop-sub">マネーフォワードME → 資産 → 資産推移 → 月次 → CSVダウンロード</div>
+        <div class="drop-sub">CSVにある月だけ反映します。ほかの月は残ります。</div>
         <input type="file" id="assethistfile" accept=".csv" style="display:none">
       </div>
       <div class="err" id="err-msg"></div>
@@ -1677,7 +1677,6 @@ function saveStorage() {
   try {
     localStorage.setItem('kakeibo_csv', JSON.stringify(csvFileMap));
     localStorage.setItem('kakeibo_assets', JSON.stringify(manualAssets));
-    localStorage.setItem('kakeibo_ah', JSON.stringify(assetHistory));
     localStorage.setItem('kakeibo_inc', JSON.stringify(manualInc));
     localStorage.setItem('kakeibo_exp', JSON.stringify(manualExp));
     localStorage.setItem('kakeibo_nextId', String(nextId));
@@ -1706,7 +1705,7 @@ function loadStorage() {
     const assets = localStorage.getItem('kakeibo_assets');
     if (assets) manualAssets = JSON.parse(assets);
     const ah = localStorage.getItem('kakeibo_ah');
-    if (ah) assetHistory = JSON.parse(ah);
+    assetHistory = JSON.parse(ah ?? '[]');
     const inc = localStorage.getItem('kakeibo_inc');
     if (inc) manualInc = JSON.parse(inc);
     const exp = localStorage.getItem('kakeibo_exp');
@@ -2094,35 +2093,85 @@ function commitAssetImport() {
   showToast(sel.length + '件の口座を取り込みました。', 'success');
 }
 
-/* CSV type auto-detection: checks if first data line looks like asset history */
+/* Asset-history identification is independent of column order. */
 function isAssetHistCSV(text) {
-  const header = splitCSVLine(text.replace(/^\uFEFF/, '').split(/\r?\n/)[0] || '');
-  return /日付/.test(header[0] || '') && /合計|総資産|資産総額/.test(header[1] || '');
+  const line = text.replace(/^\uFEFF/, '').split(/\r?\n/).find(l => l.trim()) || '';
+  const names = splitCSVLine(line).map(normalizeAssetHeader);
+  return names.includes('日付') && names.some(n => ASSET_HEADER_KEYS.get(n) === 'total');
 }
 
 function applyAssetHistData(text, filename = '資産推移CSV') {
-  let rows;
-  try { rows = parseAssetHistCSV(text); }
-  catch (error) { showToast(error.message, 'error', 7000); return null; }
+  let rows, baseline;
+  try {
+    rows = parseAssetHistCSV(text);
+    if (rows.length) baseline = localStorage.getItem('kakeibo_ah');
+    if (rows.length && JSON.stringify(JSON.parse(baseline ?? '[]')) !== JSON.stringify(assetHistory)) {
+      throw new Error('保存済みの資産推移が別の画面で変わったか、読み込めません。再読み込みしてから取り込んでください。');
+    }
+  } catch (error) { showToast(error.message, 'error', 7000); return null; }
   if (!rows.length) return false;
-  const byMonth = {};
-  rows.forEach(r => { if (!byMonth[r.month]) byMonth[r.month] = r; });
-  const next = Object.values(byMonth).sort((a,b)=>a.month.localeCompare(b.month));
-  const duplicateCount = rows.length - next.length;
+  const incoming = new Map();
+  for (const row of rows) {
+    const best = incoming.get(row.month);
+    if (!best || best.date < row.date) incoming.set(row.month, row);
+  }
+  const merged = new Map(assetHistory.map(row => [row.month, row]));
+  const headings = splitCSVLine(text.replace(/^\uFEFF/, '').split(/\r?\n/).find(l => l.trim()) || '');
+  const present = new Set(headings.map(h => ASSET_HEADER_KEYS.get(normalizeAssetHeader(h))));
+  const corrections = [];
+  let added = 0, updated = 0, unchanged = 0, older = 0;
+  for (const [month, row] of incoming) {
+    const old = merged.get(month);
+    if (!old) added++;
+    else if (old.date && old.date > row.date) { older++; continue; }
+    else if (old.date === row.date && AH_COLS.every(key => Number(old[key] ?? 0) === row[key])) { unchanged++; continue; }
+    else {
+      if (old.date === row.date) {
+        const omitted = AH_COLS.some(key => !present.has(key) && Number(old[key] ?? 0) !== 0);
+        if (omitted) {
+          showToast(row.date+'の同日更新に、保存済みの残高がある内訳列がありません。内訳を含むCSVか、ゼロを明示したCSVを選んでください。', 'error', 9000);
+          return null;
+        }
+        const diff = AH_COLS.filter(k => Number(old[k] ?? 0) !== row[k])
+          .map(k => ASSET_PREVIEW_NAMES[k]+' '+Number(old[k] ?? 0).toLocaleString('ja-JP')+'→'+row[k].toLocaleString('ja-JP')+'円');
+        corrections.push(row.date+'：'+diff.join('、'));
+      }
+      updated++;
+    }
+    merged.set(month, row);
+  }
+  if (!added && !updated) {
+    showToast('反映する変更はありません。同じ内容や保存済みより古いデータは書き込みません。', 'info');
+    return null;
+  }
+  const next = [...merged.values()].sort((a,b) => a.month.localeCompare(b.month));
+  const months = [...incoming.keys()].sort();
+  const duplicateCount = rows.length - incoming.size;
+  // Keep same-date changes within the readable length of a native confirmation dialog.
+  if (corrections.length > 4 || corrections.join('\n').length > 540) {
+    showToast('同日の修正内容を1画面で確認できません。CSVを少数の月に分けて取り込んでください。', 'error', 9000);
+    return null;
+  }
   const preview = [
-    `「${filename}」の資産取込前確認`,
-    `${rows.length}行 → ${next.length}ヶ月分（${next[0].month}〜${next[next.length-1].month}）`,
-    `最新月の総資産 ${next[next.length-1].total.toLocaleString('ja-JP')}円`,
-    assetHistory.length ? `既存の資産推移 ${assetHistory.length}ヶ月分をすべて置き換えます。CSVにない月は残りません。` : '資産推移を新しく登録します。',
+    '「'+filename+'」の資産取込前確認',
+    rows.length+'行 → '+months.length+'ヶ月分（'+months[0]+'〜'+months.at(-1)+'）',
+    '新規 '+added+'ヶ月 / 更新 '+updated+'ヶ月 / 維持 '+(assetHistory.length-updated)+'ヶ月',
+    '同じ内容 '+unchanged+'ヶ月、保存済みより古い行 '+older+'ヶ月は変更しません。CSVにない月も残します。',
+    '反映後の最新月の総資産 '+next.at(-1).total.toLocaleString('ja-JP')+'円',
+    ...(corrections.length ? ['同じ日付の置き換え（変更前→変更後）\n'+corrections.join('\n')] : []),
     '収支CSV・手動入力は変更しません。',
-    duplicateCount ? `同じ月の重複 ${duplicateCount}行：CSVで最初に出現する行のみ採用します（日付順への自動変更はしません）。` : '同じ月の重複はありません。',
-    '続けますか？ キャンセルすると保存データは変更しません。'
+    duplicateCount ? '同じ月の重複 '+duplicateCount+'行：最も新しい日付を採用します。' : '同じ月の重複はありません。',
+    '差分を取り込みますか？'
   ];
   if (!confirm(preview.join('\n\n'))) { showToast('資産推移の取り込みを取り消しました', 'info'); return null; }
   if (pendingBackupRecovery) { showToast('復旧用の元データをバックアップに書き出してから再読み込みしてください。', 'error'); return null; }
-  // One atomic key write: unrelated transaction/manual data cannot be partially overwritten.
-  try { localStorage.setItem('kakeibo_ah', JSON.stringify(next)); }
-  catch (error) { showToast('資産推移の保存に失敗しました。元のデータは変更していません。バックアップや空き容量を確認してください。', 'error', 10000); return null; }
+  try {
+    if (localStorage.getItem('kakeibo_ah') !== baseline) {
+      showToast('確認中に資産推移が変更されました。再読み込みしてから取り込んでください。','error');
+      return null;
+    }
+    localStorage.setItem('kakeibo_ah', JSON.stringify(next));
+  } catch (error) { showToast('資産推移の保存に失敗しました。元のデータは変更していません。バックアップや空き容量を確認してください。', 'error', 10000); return null; }
   assetHistory = next;
   renderAssetHistSummary();
   switchTab('dashboard');
@@ -3392,6 +3441,7 @@ function closeHelpModal() { document.getElementById('help-modal').classList.remo
    乱数は固定シードで再現性を持たせ、全機能（サブスク検出・季節性・
    前年同月比・大口取引など）が体験できるようにデータを作る */
 function loadSampleData() {
+  if (pendingBackupRecovery) { showToast('復旧用の元データを先に書き出してください。', 'error'); return; }
   if (Object.keys(csvFileMap).length && !confirm('サンプルデータを追加します。既存のデータはそのまま残ります。よろしいですか？')) return;
   let seed = 20250101;
   const rnd = () => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed / 0x7fffffff; };
@@ -3454,20 +3504,29 @@ function loadSampleData() {
     if (isDec) push(new Date(y, mo, 20), '百貨店 歳暮・ギフト', '交際費', -42000, 'exp', '楽天カード');
   }
 
-  csvFileMap['（サンプルデータ）.csv'] = rows;
   if (!assetHistory.length) {
+    const sampleHistory = [];
     let total = 3200000;
-    assetHistory = [];
     for (let back = 13; back >= 0; back--) {
       const d = new Date(now.getFullYear(), now.getMonth() - back, 1);
       total += 120000 + Math.round((rnd() - .35) * 90000);
-      assetHistory.push({
+      sampleHistory.push({
         month: `${d.getFullYear()}/${String(d.getMonth()+1).padStart(2,'0')}`,
         total, cash: Math.round(total * .42), funds: Math.round(total * .33),
         stocks: Math.round(total * .15), stocksM: 0, pension: Math.round(total * .10),
       });
     }
+    try {
+      const existing = JSON.parse(localStorage.getItem('kakeibo_ah') ?? '[]');
+      if (!Array.isArray(existing)) throw new Error('invalid asset history');
+      if (existing.length) assetHistory = existing;
+      else {
+        localStorage.setItem('kakeibo_ah', JSON.stringify(sampleHistory));
+        assetHistory = sampleHistory;
+      }
+    } catch (error) { showToast('サンプルの資産推移を保存できませんでした。既存の資産推移は変更していません。', 'error', 9000); return; }
   }
+  csvFileMap['（サンプルデータ）.csv'] = rows;
   if (!manualAssets.length) {
     manualAssets = [
       { id: nextId++, name: '三井住友銀行', amt: 1350000 },
@@ -4232,26 +4291,58 @@ let assetHistory = [];
 let ahChart = null, ahChart2 = null;
 
 const AH_COLS = ['total','cash','stocks','stocksM','funds','pension','points','other'];
+const ASSET_PREVIEW_NAMES = {
+  total:'合計',cash:'現金等',stocks:'株式',stocksM:'信用',funds:'投信',pension:'年金',points:'ポイント',other:'その他'
+};
+const ASSET_HEADER_KEYS = new Map(Object.entries({
+  '日付':'date','合計':'total','総資産':'total','資産総額':'total',
+  '現金':'cash','預金・現金':'cash','預金・現金・暗号資産':'cash','預金・現金・仮想通貨':'cash',
+  '株式':'stocks','株式(現物)':'stocks','信用':'stocksM','株式(信用)':'stocksM',
+  '投信':'funds','投資信託':'funds','年金':'pension','ポイント':'points',
+  'その他':'other','その他の資産':'other','債券':'other','FX':'other','保険':'other','不動産':'other'
+}));
+function normalizeAssetHeader(label) {
+  return label.normalize('NFKC').trim().replace(/\s*\(円\)$/, '').replace(/\s+/g, '');
+}
 
 function parseAssetHistCSV(text) {
   const lines = text.replace(/^\uFEFF/, '').split(/\r?\n/).filter(l => l.trim());
-  if (lines.length < 2 || !isAssetHistCSV(text)) return [];
+  if (!lines.length || !isAssetHistCSV(text)) return [];
+  const validLine = /^(?:"(?:[^"]|"")*"|[^",]*)(?:,(?:"(?:[^"]|"")*"|[^",]*))*$/;
+  if (!validLine.test(lines[0])) throw new Error('資産CSVの見出しの引用符が不正です。');
+  const labels = splitCSVLine(lines[0]).map(normalizeAssetHeader);
+  const keys = labels.map(n => ASSET_HEADER_KEYS.get(n));
+  if (keys.some(k => !k) || new Set(labels).size !== labels.length) {
+    throw new Error('未対応または重複した資産CSVの列があります。標準の資産推移CSVを使用してください。');
+  }
+  if (keys.filter(k => k === 'date').length !== 1 || keys.filter(k => k === 'total').length !== 1 ||
+      new Set(keys.filter(k => k !== 'other')).size !== keys.filter(k => k !== 'other').length ||
+      labels.filter(n => n === 'その他' || n === 'その他の資産').length > 1) {
+    throw new Error('同じ資産項目の列が重複しています。');
+  }
+  const exactDates = new Map();
   return lines.slice(1).map((line, index) => {
-    if (!/^(?:"(?:[^"]|"")*"|[^",]*)(?:,(?:"(?:[^"]|"")*"|[^",]*))*$/.test(line)) throw new Error(`資産CSV ${index+2}行目の引用符が不正です。取り込みは行いません。`);
+    const num = index + 2;
+    if (!validLine.test(line)) throw new Error('資産CSV '+num+'行目の引用符が不正です。');
     const cols = splitCSVLine(line).map(c => c.trim());
-    const match = /^(\d{4})\/(\d{2})\/(\d{2})$/.exec(cols[0]);
+    const dateText = cols[keys.indexOf('date')];
+    const match = /^(\d{4})\/(\d{2})\/(\d{2})$/.exec(dateText ?? '');
     const date = match && new Date(Date.UTC(+match[1], +match[2]-1, +match[3]));
-    if (!match || date.getUTCFullYear() !== +match[1] || date.getUTCMonth()+1 !== +match[2] || date.getUTCDate() !== +match[3] || cols.length !== AH_COLS.length+1) {
-      throw new Error(`資産CSV ${index+2}行目の日付または列数が不正です。取り込みは行いません。`);
+    if (!match || date.getUTCFullYear() !== +match[1] || date.getUTCMonth()+1 !== +match[2] || date.getUTCDate() !== +match[3] || cols.length !== keys.length) {
+      throw new Error('資産CSV '+num+'行目の日付または列数が不正です。');
     }
-    const obj = { date: cols[0], month: cols[0].slice(0,7) };
-    AH_COLS.forEach((k,i) => {
-      const raw = cols[i+1];
-      if (!/^-?(?:\d+|\d{1,3}(?:,\d{3})+)$/.test(raw)) throw new Error(`資産CSV ${index+2}行目の金額が不正です。取り込みは行いません。`);
-      const value = raw.replace(/,/g, '');
-      if (!/^-?\d+$/.test(value) || !Number.isSafeInteger(Number(value))) throw new Error(`資産CSV ${index+2}行目の金額が不正です。取り込みは行いません。`);
-      obj[k] = Number(value);
+    const obj = { date: dateText, month: dateText.slice(0,7), ...Object.fromEntries(AH_COLS.map(k => [k,0])) };
+    keys.forEach((key,i) => {
+      if (key === 'date') return;
+      const raw = cols[i];
+      if (!/^-?(?:\d+|\d{1,3}(?:,\d{3})+)$/.test(raw)) throw new Error('資産CSV '+num+'行目の金額が不正です。');
+      const value = Number(raw.replace(/,/g, ''));
+      if (!Number.isSafeInteger(value) || !Number.isSafeInteger(obj[key]+value)) throw new Error('資産CSV '+num+'行目の金額が不正です。');
+      obj[key] += value;
     });
+    const signature = JSON.stringify(obj);
+    if (exactDates.has(dateText) && signature !== exactDates.get(dateText)) throw new Error('同じ日付に異なる資産額があります。CSVを確認してください。');
+    exactDates.set(dateText, signature);
     return obj;
   });
 }
@@ -4300,7 +4391,24 @@ function renderAssetHistSummary() {
       <button class="action-btn" onclick="clearAssetHist()">削除</button>
     </div>`;
 }
-function clearAssetHist() { assetHistory=[]; saveStorage(); renderAssetHistSummary(); renderDashboard(); showToast('資産推移データを削除しました', 'info'); }
+function clearAssetHist() {
+  if (pendingBackupRecovery) { showToast('復旧用の元データを先に書き出してください。', 'error'); return; }
+  try {
+    const baseline = localStorage.getItem('kakeibo_ah');
+    if (JSON.stringify(JSON.parse(baseline ?? '[]')) !== JSON.stringify(assetHistory)) {
+      showToast('別の画面で資産推移が変更されました。再読み込みしてから削除してください。', 'error'); return;
+    }
+    if (!assetHistory.length || !confirm('資産推移 '+assetHistory.length+'ヶ月分だけを削除します。取引・手動入力は削除しません。よろしいですか？')) return;
+    if (localStorage.getItem('kakeibo_ah') !== baseline) {
+      showToast('確認中に資産推移が変更されました。再読み込みしてください。', 'error'); return;
+    }
+    localStorage.setItem('kakeibo_ah', '[]');
+  } catch (error) { showToast('資産推移を削除できませんでした。元のデータは変更していません。', 'error'); return; }
+  assetHistory = [];
+  renderAssetHistSummary();
+  renderDashboard();
+  showToast('資産推移データを削除しました', 'info');
+}
 
 function renderAssetHist() {
   const section = document.getElementById('dash-ah-section');
